@@ -1,80 +1,89 @@
-name: Create release
+name: Release
 
 on:
   workflow_dispatch:
     inputs:
-      bump:
-        description: Increment major, minor, or patch version
-        type: choice
+      version:
+        description: Version to release (e.g., 2.0.0)
+        type: string
         required: true
-        default: auto
-        options:
-          - auto
-          - major
-          - minor
-          - patch
 
-permissions:
-  contents: write
-  packages: write
+permissions: {}
+
+env:
+  CONTAINER_IMAGE: ghcr.io/${{ github.repository_owner }}/koe
 
 concurrency: ${{ github.workflow }}
 
 jobs:
   create-release:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 5
     steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Create release archive
+        run: |
+          set -u
+          cp -r ./deployment ./koe
+          zip -r "koe_${VERSION}.zip" ./koe
+          rm -rf ./koe
+        env:
+          VERSION: ${{ inputs.version }}
+
+      - name: Create GitHub Release
+        run: |
+          set -u
+          gh release create --draft --generate-notes --target "$GITHUB_SHA" "v$VERSION" "koe_${VERSION}.zip"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+
+  create-image-tags:
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
       - name: Make sure that the container image is built
-        run: skopeo inspect 'docker://ghcr.io/ciffelia/koe:git-${{ github.sha }}'
-
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 18
-
-      - name: Setup devtools
-        run: yarn install --immutable
-        working-directory: ./devtools
-
-      - name: Configure git author
         run: |
-          git config user.name 'github-actions'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          set -u
+          skopeo inspect "docker://$CONTAINER_IMAGE:git-$GITHUB_SHA"
 
-      - name: Create release
+      - name: Generate image tags
+        id: generate-image-tags
         run: |
-          echo 'Creating ${{ inputs.bump }} release'
-
-          if [ '${{ inputs.bump }}' == 'auto' ]; then
-            yarn run create-release
-          else
-            yarn run create-release '${{ inputs.bump }}'
-          fi
+          set -u
+          tags="$(bun run ./generate-image-tags.js "$VERSION")"
+          echo "$tags"
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
         working-directory: ./devtools
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Generate Docker tags
-        id: generate-docker-tags
-        run: |
-          tags="$(yarn run generate-docker-tags)"
-          echo "$tags"
-          echo "tags=$tags" >> $GITHUB_OUTPUT
-        working-directory: ./devtools
+          VERSION: ${{ inputs.version }}
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
         with:
           registry: ghcr.io
-          username: ${{ github.repository_owner }}
+          username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create Docker tags
+      - name: Push image tags
         run: |
-          for tag in ${{ steps.generate-docker-tags.outputs.tags }}
+          set -u
+          for tag in $TAGS
           do
-            skopeo copy --all 'docker://ghcr.io/ciffelia/koe:git-${{ github.sha }}' "docker://ghcr.io/ciffelia/koe:$tag"
+            skopeo copy --all "docker://$CONTAINER_IMAGE:git-$GITHUB_SHA" "docker://$CONTAINER_IMAGE:$tag"
           done
+        env:
+          TAGS: ${{ steps.generate-image-tags.outputs.tags }}

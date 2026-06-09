@@ -1,0 +1,69 @@
+use anyhow::{Context as _, Result};
+use log::debug;
+use serenity::{
+    client::Context,
+    model::id::{ChannelId, GuildId, UserId},
+};
+
+use crate::{app_state, voice_call};
+
+pub async fn handle_update(ctx: &Context, guild_id: Option<GuildId>) -> Result<()> {
+    let Some(guild_id) = guild_id else {
+        return Ok(());
+    };
+
+    let Some(current_voice_channel_id) = get_current_voice_channel_id(ctx, guild_id)? else {
+        return Ok(());
+    };
+
+    let current_channel_user_list =
+        list_users_in_voice_channel(ctx, guild_id, current_voice_channel_id)
+            .context("Failed to count the number of users in the bot's channel")?;
+
+    // VCのメンバーがKoe自身のみになった場合は抜ける
+    if current_channel_user_list.len() == 1 {
+        voice_call::leave(ctx, guild_id)
+            .await
+            .context("Failed to leave voice channel")?;
+
+        let state = app_state::get(ctx).await?;
+        state.connected_guild_states.remove(&guild_id);
+
+        debug!("Automatically disconnected in guild {}", guild_id.get());
+    }
+
+    Ok(())
+}
+
+fn get_current_voice_channel_id(ctx: &Context, guild_id: GuildId) -> Result<Option<ChannelId>> {
+    let current_user_id = ctx.cache.current_user().id;
+
+    let guild = guild_id
+        .to_guild_cached(&ctx.cache)
+        .context("Failed to find guild in the cache")?;
+
+    let Some(current_voice_state) = guild.voice_states.get(&current_user_id) else {
+        return Ok(None);
+    };
+
+    Ok(current_voice_state.channel_id)
+}
+
+fn list_users_in_voice_channel(
+    ctx: &Context,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+) -> Result<Vec<UserId>> {
+    let guild = guild_id
+        .to_guild_cached(&ctx.cache)
+        .context("Failed to find guild in the cache")?;
+
+    let list = guild
+        .voice_states
+        .iter()
+        .filter(|(_, state)| state.channel_id == Some(channel_id))
+        .map(|(_, state)| state.user_id)
+        .collect();
+
+    Ok(list)
+}
